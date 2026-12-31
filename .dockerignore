@@ -4,3 +4,7 @@ dist
 .git
 .gitignore
 README.md
+
+data
+*.zip
+**/secret.yaml

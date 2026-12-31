@@ -5,7 +5,7 @@ Discord bot that answers TwitchMIDI / TwitchMIDI+ documentation questions. Per-u
 ## Commands
 
 ```bash
-pnpm install        # install deps (packageManager: pnpm@11)
+pnpm install        # install deps (packageManager: pnpm@12)
 pnpm start          # run bot (tsx src/index.ts)
 pnpm dev            # run bot with watch/reload
 pnpm build          # tsc -> dist/
@@ -44,7 +44,7 @@ Single long-running Node process (`src/index.ts`) holding one Discord gateway co
 ## Gotchas
 
 - **Gemma has no function-calling round-trip.** The model can emit a `functionCall`, but sending the `functionResponse` back 500s (`ApiError INTERNAL`). That is why RAG is done manually in `llm.ts` instead of letting the model call MCP tools. Do not reintroduce tool-calling for Gemma.
-- **Gemma 500 INTERNAL is non-deterministic.** Same prompt can fail then succeed; bigger payloads fail more. `askGemini` retries up to `MAX_RETRIES` with backoff. Larger `DOC_TOP_K` raises the failure rate. (The MCP-redeploy de-auth 500 is a different, non-retryable case → exhausts retries → friendly error.)
+- **Gemma 500 INTERNAL is non-deterministic.** Same prompt can fail then succeed; bigger payloads fail more. `askGemini` retries up to `MAX_RETRIES` with backoff, a 30s timeout per attempt, alternating between the models in `MODELS`. Larger `DOC_TOP_K` raises the failure rate. (The MCP-redeploy de-auth 500 is a different, non-retryable case → exhausts retries → friendly error.)
 - **Rate limit.** `llmQueue` (p-queue) enforces concurrency 1, 5 queries/minute. Keep it.
 - **Single instance only.** k8s `Deployment` uses `strategy: Recreate`, not RollingUpdate — two pods = two gateway connections = duplicate replies. Also matches the ReadWriteOnce SQLite PVC. Keep replicas at 1.
 - **History is in-memory.** A restart wipes all conversation memory; creds survive in SQLite.

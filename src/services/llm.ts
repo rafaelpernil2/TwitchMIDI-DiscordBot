@@ -1,12 +1,14 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import PQueue from 'p-queue';
 import type { MCPService } from './mcp.js';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY || '',
+  // SDK v3 defaults to v1; stay on the API version this bot was tested against.
+  apiVersion: 'v1beta',
 });
 
-const SYSTEM_INSTRUCTION = "You are the TwitchMIDI Docs Discord Bot (TwitchMIDI Docs#9567), a free helper for TwitchMIDI and TwitchMIDI+ users. You are powered by Gemma 4 31B. You remember the last 10 messages per user, then forget earlier context. You answer questions from the official TwitchMIDI+ documentation — you cannot control TwitchMIDI, modify settings, or do anything on Twitch. You are given DOCUMENTATION CONTEXT retrieved from the official docs for each question; answer using only that context plus the conversation history. If the context does not contain the answer, explicitly state that you couldn't find it in the docs rather than hallucinating. Reply in the same language the user wrote in. Format responses for Discord: use plain text and Unicode characters directly (→ ← × ≤ etc.), never LaTeX notation like $\\rightarrow$ or $$...$$.";
+const SYSTEM_INSTRUCTION = "You are the TwitchMIDI Docs Discord Bot (TwitchMIDI Docs#9567), a free helper for TwitchMIDI and TwitchMIDI+ users. You are powered by Gemma 4. You remember the last 10 messages per user, then forget earlier context. You answer questions from the official TwitchMIDI+ documentation — you cannot control TwitchMIDI, modify settings, or do anything on Twitch. You are given DOCUMENTATION CONTEXT retrieved from the official docs for each question; answer using only that context plus the conversation history. If the context does not contain the answer, explicitly state that you couldn't find it in the docs rather than hallucinating. Reply in the same language the user wrote in. Format responses for Discord: use plain text and Unicode characters directly (→ ← × ≤ etc.), never LaTeX notation like $\\rightarrow$ or $$...$$.";
 
 // Enforce 15 RPM limit (1 concurrency, max 5 full queries per minute to be safe)
 const llmQueue = new PQueue({
@@ -55,6 +57,12 @@ async function retrieveDocs(mcpService: MCPService, query: string): Promise<stri
 // error in index.ts.)
 // 503 UNAVAILABLE ("high demand") is transient Google-side overload; retried
 // the same way, backoff is exponential so overload spikes get time to clear.
+// Overload also shows up as calls that hang for ~1 min before failing, so each
+// attempt has a timeout, and attempts alternate models so a retry is not stuck
+// behind the same overloaded one.
+// 26B first: in production it answered in 1-5s while 31B mostly returned 503 or timed out.
+const MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it'];
+const ATTEMPT_TIMEOUT_MS = 30_000;
 const RETRYABLE_STATUS = [500, 503];
 const MAX_RETRIES = 3;
 const RETRY_BASE_MS = 1000;
@@ -68,26 +76,30 @@ export async function askGemini(mcpService: MCPService, prompt: string, history:
       ? `DOCUMENTATION CONTEXT:\n${docs}\n\nUSER QUESTION:\n${prompt}`
       : `No documentation was found for this query.\n\nUSER QUESTION:\n${prompt}`;
 
-    const currentChat = ai.chats.create({
-      model: 'gemma-4-31b-it',
-      config: {
-         systemInstruction: SYSTEM_INSTRUCTION,
-      },
-      history: history.map(h => ({
-         role: h.role,
-         parts: h.parts
-      }))
-    });
+    const contents = [...history, { role: 'user', parts: [{ text: augmentedPrompt }] }];
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      const model = MODELS[attempt % MODELS.length];
+      const signal = AbortSignal.timeout(ATTEMPT_TIMEOUT_MS);
+      const start = Date.now();
       try {
-        const response = await currentChat.sendMessage({
-          message: augmentedPrompt
+        const response = await ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            // MINIMAL = thinking off for Gemma 4; answers come from the injected docs.
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            abortSignal: signal,
+          },
         });
+        console.log(`${model} answered in ${Date.now() - start}ms`);
         return response.text || 'Sorry, I got an empty response.';
       } catch (err: any) {
-        if (RETRYABLE_STATUS.includes(err?.status) && attempt < MAX_RETRIES) {
-          console.warn(`Gemma ${err.status}, retry ${attempt + 1}/${MAX_RETRIES}`);
+        const retryable = signal.aborted || RETRYABLE_STATUS.includes(err?.status);
+        if (retryable && attempt < MAX_RETRIES) {
+          const reason = signal.aborted ? 'timeout' : err.status;
+          console.warn(`${model} ${reason} after ${Date.now() - start}ms, retry ${attempt + 1}/${MAX_RETRIES}`);
           await sleep(RETRY_BASE_MS * 2 ** attempt);
           continue;
         }
